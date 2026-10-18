@@ -183,11 +183,17 @@ impl<'a> DeviceAllocationContext<'a> {
         let allocation_info =
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
-            self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
-        } else {
-            self.create_committed_buffer(raw_desc, location)?
-        };
+        // On a software adapter, CPU-written buffers are committed so they can live in
+        // write-back memory (see `committed_buffer_cpu_page_property`).
+        let software_upload = self.shared.private_caps.software_adapter
+            && matches!(location, MemoryLocation::CpuToGpu);
+
+        let (resource, allocation) =
+            if self.shared.private_caps.suballocation_supported && !software_upload {
+                self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
+            } else {
+                self.create_committed_buffer(raw_desc, location)?
+            };
 
         if let Some(label) = desc.label {
             resource.set_name(label)?;
@@ -414,12 +420,10 @@ impl<'a> DeviceAllocationContext<'a> {
 
         let heap_properties = Direct3D12::D3D12_HEAP_PROPERTIES {
             Type: Direct3D12::D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: match location {
-                MemoryLocation::GpuOnly => Direct3D12::D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-                MemoryLocation::CpuToGpu => Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
-                MemoryLocation::GpuToCpu => Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                _ => unreachable!(),
-            },
+            CPUPageProperty: committed_buffer_cpu_page_property(
+                location,
+                self.shared.private_caps.software_adapter,
+            ),
             MemoryPoolPreference: match (is_uma, location) {
                 // On dedicated GPUs, we only use L1 for GPU-only allocations.
                 (false, MemoryLocation::GpuOnly) => Direct3D12::D3D12_MEMORY_POOL_L1,
@@ -599,5 +603,64 @@ impl<'a> DeviceAllocationContext<'a> {
         }
 
         Ok(allocation_info)
+    }
+}
+
+/// The CPU page property of a committed buffer's heap.
+///
+/// On a software adapter the CPU also executes the GPU's copies, so memory the CPU writes
+/// is write-back: write-combined memory is uncached for those reads.
+fn committed_buffer_cpu_page_property(
+    location: MemoryLocation,
+    software_adapter: bool,
+) -> Direct3D12::D3D12_CPU_PAGE_PROPERTY {
+    match location {
+        MemoryLocation::GpuOnly => Direct3D12::D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        MemoryLocation::CpuToGpu if software_adapter => {
+            Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+        }
+        MemoryLocation::CpuToGpu => Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+        MemoryLocation::GpuToCpu => Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpu_allocator::MemoryLocation;
+    use windows::Win32::Graphics::Direct3D12;
+
+    use super::committed_buffer_cpu_page_property;
+
+    #[test]
+    fn hardware_adapter_page_properties() {
+        assert_eq!(
+            committed_buffer_cpu_page_property(MemoryLocation::GpuOnly, false),
+            Direct3D12::D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE
+        );
+        assert_eq!(
+            committed_buffer_cpu_page_property(MemoryLocation::CpuToGpu, false),
+            Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+        );
+        assert_eq!(
+            committed_buffer_cpu_page_property(MemoryLocation::GpuToCpu, false),
+            Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+        );
+    }
+
+    #[test]
+    fn software_adapter_page_properties() {
+        assert_eq!(
+            committed_buffer_cpu_page_property(MemoryLocation::GpuOnly, true),
+            Direct3D12::D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE
+        );
+        assert_eq!(
+            committed_buffer_cpu_page_property(MemoryLocation::CpuToGpu, true),
+            Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+        );
+        assert_eq!(
+            committed_buffer_cpu_page_property(MemoryLocation::GpuToCpu, true),
+            Direct3D12::D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+        );
     }
 }
