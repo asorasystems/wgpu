@@ -23,12 +23,10 @@ enum AllocationInner {
     Placed {
         inner: gpu_allocator::d3d12::Allocation,
     },
-    /// This resource is a committed resource and does not belong to a
-    /// suballocated heap. We store an approximate size, so we can manage our counters
-    /// correctly.
-    ///
-    /// This is only used for Intel Xe drivers, which have a bug that
-    /// prevents suballocation from working correctly.
+    /// This resource does not belong to a suballocated heap: it is committed, where
+    /// suballocation is not supported (Intel Xe drivers), or it was created outside
+    /// wgpu-hal (swap chain buffers, `texture_from_raw`, `buffer_from_raw`). We store an
+    /// approximate size, so we can manage our counters correctly.
     Committed { size: u64 },
 }
 
@@ -173,9 +171,11 @@ impl<'a> DeviceAllocationContext<'a> {
         let is_cpu_write = desc.usage.contains(wgt::BufferUses::MAP_WRITE);
 
         let location = match (is_cpu_read, is_cpu_write) {
-            (true, true) => MemoryLocation::CpuToGpu,
             (true, false) => MemoryLocation::GpuToCpu,
-            (false, true) => MemoryLocation::CpuToGpu,
+            // On a software adapter the CPU also executes the copies out of a buffer it
+            // writes, and write-combined memory is uncached for those reads.
+            (_, true) if self.shared.private_caps.software_adapter => MemoryLocation::GpuToCpu,
+            (_, true) => MemoryLocation::CpuToGpu,
             (false, false) => MemoryLocation::GpuOnly,
         };
 

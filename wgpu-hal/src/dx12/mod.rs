@@ -359,6 +359,8 @@ struct PrivateCapabilities {
     heap_create_not_zeroed: bool,
     casting_fully_typed_format_supported: bool,
     suballocation_supported: bool,
+    /// Whether the adapter is a software rasterizer such as WARP (`DXGI_ADAPTER_FLAG_SOFTWARE`).
+    software_adapter: bool,
     shader_model: naga::back::hlsl::ShaderModel,
     max_sampler_descriptor_heap_size: u32,
     unrestricted_buffer_texture_copy_pitch_supported: bool,

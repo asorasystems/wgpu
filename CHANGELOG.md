@@ -70,6 +70,12 @@ Bottom level categories:
 - Prefer an EGL config with 8 bits per color channel when choosing the GLES framebuffer configuration, so drivers that list an RGB565 config first (e.g. SwiftShader on the Android 11 emulator) no longer quantize presented colors. By @Victorbs-01 in [#10981](https://github.com/gfx-rs/wgpu/pull/10981).
 - Fix multisampled render passes resolving only the area inside the last scissor rect, which left the rest of the resolve target with stale contents. By @Ericky14 in [#11205](https://github.com/gfx-rs/wgpu/pull/11205).
 
+### Performance
+
+#### DX12
+
+- On a software adapter such as WARP, buffers the CPU writes (`MAP_WRITE` and staging buffers) now live in write-back memory instead of write-combined memory, since the CPU also executes the copies out of them. A 17 MB `Queue::write_texture` frame at 2475x1710 on WARP went from about 535 ms to one refresh. By `@<github-user>` in [#XXXXX](https://github.com/gfx-rs/wgpu/pull/XXXXX).
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes
