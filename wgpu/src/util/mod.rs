@@ -153,6 +153,12 @@ pub fn pipeline_cache_key(adapter_info: &wgt::AdapterInfo) -> Option<String> {
             "wgpu_pipeline_cache_vulkan_{}_{}",
             adapter_info.vendor, adapter_info.device
         )),
+        wgt::Backend::Dx12 => Some(format!(
+            // The vendor/device name the adapter; the compiler and its version are
+            // validated by the cache's own key, which leads to clearing an outdated cache.
+            "wgpu_pipeline_cache_dx12_{}_{}",
+            adapter_info.vendor, adapter_info.device
+        )),
         _ => None,
     }
 }

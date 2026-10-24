@@ -1153,9 +1153,9 @@ bitflags_array! {
         ///
         /// Supported platforms:
         /// - Vulkan
+        /// - DX12 (compiled shaders; the driver's own pipeline state is not kept)
         ///
         /// Unimplemented Platforms:
-        /// - DX12
         /// - Metal
         #[name("wgpu-pipeline-cache")]
         const PIPELINE_CACHE = 1 << 41;

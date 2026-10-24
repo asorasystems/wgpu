@@ -80,6 +80,7 @@ mod descriptor;
 mod device;
 mod device_creation;
 mod instance;
+mod pipeline_cache;
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
@@ -766,6 +767,9 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    /// What a pipeline cache's data is validated against, `None` where the compiler's
+    /// version cannot be read (`pipeline_cache` module).
+    pipeline_cache_validation_key: Option<[u8; 16]>,
     counters: Arc<wgt::HalCounters>,
 }
 
@@ -1221,6 +1225,16 @@ pub(super) enum CompiledShader {
 }
 
 impl CompiledShader {
+    /// The bytecode's bytes, borrowed from the blob or vector that holds them.
+    fn bytecode(&self) -> &[u8] {
+        let native = self.create_native_shader();
+        if native.BytecodeLength == 0 {
+            return &[];
+        }
+        // The pointer and length name the bytes `self` holds, which live as long as it.
+        unsafe { core::slice::from_raw_parts(native.pShaderBytecode.cast(), native.BytecodeLength) }
+    }
+
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
         match self {
             CompiledShader::Dxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
@@ -1263,8 +1277,11 @@ impl crate::DynComputePipeline for ComputePipeline {}
 unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
 
+/// Compiled shaders, kept for the pipelines made with this cache (`pipeline_cache` module).
 #[derive(Debug)]
-pub struct PipelineCache;
+pub struct PipelineCache {
+    entries: Mutex<pipeline_cache::Entries>,
+}
 
 impl crate::DynPipelineCache for PipelineCache {}
 
