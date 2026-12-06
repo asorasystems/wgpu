@@ -57,11 +57,15 @@ pub(crate) fn supports_allow_tearing(factory: &DxgiFactory) -> bool {
 }
 
 /// Builds the flip-model `DXGI_SWAP_CHAIN_DESC1`.
+///
+/// `scaling` says how DWM shows buffers whose size differs from the target's: composition swap
+/// chains require `DXGI_SCALING_STRETCH`.
 pub(crate) fn swap_chain_descriptor(
     format: Dxgi::Common::DXGI_FORMAT,
     size: wgt::Extent3d,
     buffer_count: u32,
     alpha_mode: Dxgi::Common::DXGI_ALPHA_MODE,
+    scaling: Dxgi::DXGI_SCALING,
     flags: Dxgi::DXGI_SWAP_CHAIN_FLAG,
 ) -> Dxgi::DXGI_SWAP_CHAIN_DESC1 {
     Dxgi::DXGI_SWAP_CHAIN_DESC1 {
@@ -76,7 +80,7 @@ pub(crate) fn swap_chain_descriptor(
         },
         BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: buffer_count,
-        Scaling: Dxgi::DXGI_SCALING_STRETCH,
+        Scaling: scaling,
         SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
         Flags: flags.0 as u32,
     }

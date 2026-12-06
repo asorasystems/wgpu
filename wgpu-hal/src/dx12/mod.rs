@@ -1186,6 +1186,13 @@ impl crate::Surface for Surface {
                     config.extent,
                     swap_chain_buffer,
                     auxil::dxgi::conv::map_acomposite_alpha_mode(config.composite_alpha_mode),
+                    // A window's swap chain is shown unscaled from its top-left corner, so buffers
+                    // larger than the window are clipped rather than stretched, and a frame of a
+                    // stale size is never distorted. Composition swap chains require STRETCH.
+                    match self.target {
+                        SurfaceTarget::WndHandle(_) => Dxgi::DXGI_SCALING_NONE,
+                        _ => Dxgi::DXGI_SCALING_STRETCH,
+                    },
                     flags,
                 );
                 let swap_chain1 = match self.target {
