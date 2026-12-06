@@ -202,6 +202,15 @@ impl super::Device {
             )
         };
 
+        let pipeline_cache_validation_key = compiler_container
+            .identity_for_cache(&shared.private_caps, features)
+            .map(|compiler| {
+                super::pipeline_cache::validation_key(
+                    &compiler,
+                    shared.private_caps.shader_model.to_str(),
+                )
+            });
+
         Ok(super::Device {
             raw: raw.clone(),
             present_queue,
@@ -226,6 +235,7 @@ impl super::Device {
             mem_allocator,
             compiler_container,
             shader_cache: Default::default(),
+            pipeline_cache_validation_key,
             counters: Default::default(),
             limits: limits.clone(),
         })
@@ -278,6 +288,11 @@ impl super::Device {
     /// When generating the vertex shader, the fragment stage must be passed if it exists!
     /// Otherwise, the generated HLSL may be incorrect since the fragment shader inputs are
     /// allowed to be a subset of the vertex outputs.
+    ///
+    /// A shader is looked for first in the device's own shader cache, then in the pipeline
+    /// cache the pipeline is made with, if any: found there, its bytes are used as they are
+    /// and kept in the device's cache too; found in neither, it is compiled and its bytes kept
+    /// in both.
     fn load_shader(
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
@@ -285,6 +300,7 @@ impl super::Device {
         naga_stage: naga::ShaderStage,
         fragment_stage: Option<&crate::ProgrammableStage<super::ShaderModule>>,
         multisampled: bool,
+        cache: Option<&super::PipelineCache>,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         let stage_bit = auxil::map_naga_stage(naga_stage);
 
@@ -423,14 +439,34 @@ impl super::Device {
             key.shader_model.to_str()
         );
 
-        let compiled_shader = self.compiler_container.compile(
-            self,
-            &key.source,
-            source_name,
-            &key.entry_point,
-            stage_bit,
-            &full_stage,
-        )?;
+        let cache_and_key = cache.map(|cache| {
+            let cache_key = super::pipeline_cache::key(&full_stage, &key.entry_point, &key.source);
+            (cache, cache_key)
+        });
+        let found = cache_and_key
+            .as_ref()
+            .and_then(|(cache, cache_key)| cache.entries.lock().get(cache_key));
+
+        let compiled_shader = match found {
+            Some(bytecode) => super::CompiledShader::from(bytecode),
+            None => {
+                let compiled_shader = self.compiler_container.compile(
+                    self,
+                    &key.source,
+                    source_name,
+                    &key.entry_point,
+                    stage_bit,
+                    &full_stage,
+                )?;
+                if let Some((cache, cache_key)) = cache_and_key {
+                    cache
+                        .entries
+                        .lock()
+                        .insert_compiled(cache_key, compiled_shader.bytecode());
+                }
+                compiled_shader
+            }
+        };
 
         {
             let mut shader_cache = self.shader_cache.lock();
@@ -2051,6 +2087,7 @@ impl crate::Device for super::Device {
                     naga::ShaderStage::Fragment,
                     None,
                     1 < desc.multisample.count,
+                    desc.cache,
                 )?)
             }
             None => None,
@@ -2165,6 +2202,7 @@ impl crate::Device for super::Device {
                     naga::ShaderStage::Vertex,
                     desc.fragment_stage.as_ref(),
                     1 < desc.multisample.count,
+                    desc.cache,
                 )?);
 
                 for (i, (stride, vbuf)) in vertex_strides.iter_mut().zip(vertex_buffers).enumerate()
@@ -2239,6 +2277,7 @@ impl crate::Device for super::Device {
                         naga::ShaderStage::Task,
                         desc.fragment_stage.as_ref(),
                         1 < desc.multisample.count,
+                        desc.cache,
                     )?)
                 } else {
                     None
@@ -2255,6 +2294,7 @@ impl crate::Device for super::Device {
                     naga::ShaderStage::Mesh,
                     desc.fragment_stage.as_ref(),
                     1 < desc.multisample.count,
+                    desc.cache,
                 )?);
                 stream_desc.task_shader = task_shader;
                 stream_desc.mesh_shader = blob_ms.as_ref().unwrap().create_native_shader();
@@ -2313,6 +2353,7 @@ impl crate::Device for super::Device {
             naga::ShaderStage::Compute,
             None,
             false,
+            desc.cache,
         )?;
 
         let pair = {
@@ -2377,11 +2418,19 @@ impl crate::Device for super::Device {
 
     unsafe fn create_pipeline_cache(
         &self,
-        _desc: &crate::PipelineCacheDescriptor<'_>,
+        desc: &crate::PipelineCacheDescriptor<'_>,
     ) -> Result<super::PipelineCache, crate::PipelineCacheError> {
-        Ok(super::PipelineCache)
+        Ok(super::PipelineCache {
+            entries: Mutex::new(super::pipeline_cache::Entries::read(desc.data)),
+        })
+    }
+    fn pipeline_cache_validation_key(&self) -> Option<[u8; 16]> {
+        self.pipeline_cache_validation_key
     }
     unsafe fn destroy_pipeline_cache(&self, _: super::PipelineCache) {}
+    unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
+        Some(cache.entries.lock().data())
+    }
 
     unsafe fn create_query_set(
         &self,

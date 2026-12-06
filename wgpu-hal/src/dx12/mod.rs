@@ -83,6 +83,7 @@ mod conv;
 mod descriptor;
 mod device;
 mod instance;
+mod pipeline_cache;
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
@@ -473,6 +474,9 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    /// What a pipeline cache's data is validated against, `None` where the compiler's
+    /// version cannot be read (`pipeline_cache` module).
+    pipeline_cache_validation_key: Option<[u8; 16]>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }
@@ -1061,7 +1065,18 @@ impl From<&[u8]> for CompiledShader {
     }
 }
 
+impl From<Arc<[u8]>> for CompiledShader {
+    fn from(bytecode: Arc<[u8]>) -> Self {
+        Self(bytecode)
+    }
+}
+
 impl CompiledShader {
+    /// The bytecode, shared with every other holder of this shader.
+    fn bytecode(&self) -> Arc<[u8]> {
+        Arc::clone(&self.0)
+    }
+
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
         Direct3D12::D3D12_SHADER_BYTECODE {
             pShaderBytecode: self.0.as_ptr().cast(),
@@ -1103,8 +1118,11 @@ pub struct RayTracingPipeline {}
 
 impl crate::DynRayTracingPipeline for RayTracingPipeline {}
 
+/// Compiled shaders, kept for the pipelines made with this cache (`pipeline_cache` module).
 #[derive(Debug)]
-pub struct PipelineCache;
+pub struct PipelineCache {
+    entries: Mutex<pipeline_cache::Entries>,
+}
 
 impl crate::DynPipelineCache for PipelineCache {}
 

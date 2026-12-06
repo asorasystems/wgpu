@@ -579,7 +579,8 @@ impl super::Adapter {
             | wgt::Features::TEXTURE_FORMAT_NV12
             | wgt::Features::TIMESTAMP_QUERY
             | wgt::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-            | wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+            | wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+            | wgt::Features::PIPELINE_CACHE;
         features.set(
             wgt::Features::UNRESTRICTED_BYTES_PER_ROW,
             unrestricted_buffer_texture_copy_pitch_supported,
