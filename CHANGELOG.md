@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Added/New Features
+
+#### DX12
+
+- Implement `PipelineCache` on DX12: compiled shader bytecode (FXC or DXC) is kept in the cache's data and reused by later devices, validated against the compiler, its version and its flags. `Features::PIPELINE_CACHE` is now exposed on DX12. By `@<github-user>` in [#XXXXX](https://github.com/gfx-rs/wgpu/pull/XXXXX).
+
 ### Changes
 
 #### General

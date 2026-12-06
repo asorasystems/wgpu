@@ -19,10 +19,15 @@ pub(super) enum CompilerContainer {
 
 pub(super) struct CompilerFxc {
     fxc: FxcLib,
+    /// The file version of the loaded `d3dcompiler_47.dll`, `None` where it could not be read.
+    /// FXC has no version API, and the system's copy changes with Windows updates under the
+    /// same name.
+    version: Option<u64>,
 }
 
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
+    version: DxcVersion,
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
@@ -31,7 +36,30 @@ pub(super) struct CompilerDynamicDxc {
 
 pub(super) struct CompilerStaticDxc {
     max_shader_model: wgt::DxcShaderModel,
+    version: DxcVersion,
     compiler: Dxc::IDxcCompiler3,
+}
+
+/// The version a DXC answers: the major and minor version from `IDxcVersionInfo` (1.0 where
+/// it is not there), and what names its build. DXC's releases share a major and minor version
+/// across builds whose output differs (1.8.2405 and 1.8.2407 both answer 1.8), so only the
+/// build tells them apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DxcVersion {
+    major: u32,
+    minor: u32,
+    /// `None` where DXC reports neither a commit nor a version string.
+    build: Option<DxcBuild>,
+}
+
+/// What names a DXC build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DxcBuild {
+    /// The number of commits and the commit's hash, from `IDxcVersionInfo2`.
+    Commit { count: u32, hash: Vec<u8> },
+    /// The full version string from `IDxcVersionInfo3` (such as `1.7.2308.0`), for a DXC
+    /// without `IDxcVersionInfo2`, as the statically linked one is.
+    VersionString(Vec<u8>),
 }
 
 #[derive(Debug, Error)]
@@ -44,7 +72,12 @@ pub(super) enum GetContainerError {
 
 impl CompilerContainer {
     pub(super) fn new_fxc() -> Result<Self, GetContainerError> {
-        FxcLib::new_dynamic().map(|fxc| Self::Fxc(CompilerFxc { fxc }))
+        FxcLib::new_dynamic().map(|fxc| {
+            Self::Fxc(CompilerFxc {
+                fxc,
+                version: fxc_file_version(),
+            })
+        })
     }
 
     pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
@@ -53,16 +86,11 @@ impl CompilerContainer {
 
         let compiler = dxc.create_instance::<Dxc::IDxcCompiler3>()?;
 
-        let (mut major, mut minor) = (1, 0);
-        // DXC 1.0 didn't support this. If the cast fails assume it is DXC 1.0.
-        if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
-            unsafe {
-                version_info.GetVersion(&mut major, &mut minor).unwrap();
-            }
-        }
+        let version = dxc_version(&compiler);
 
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
-            max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
+            max_shader_model: wgt::DxcShaderModel::from_dxc_version(version.major, version.minor),
+            version,
             compiler,
             _dxc: dxc,
         }))
@@ -83,6 +111,7 @@ impl CompilerContainer {
 
                 Ok(CompilerContainer::StaticDxc(CompilerStaticDxc {
                     max_shader_model: wgt::DxcShaderModel::V6_7,
+                    version: dxc_version(&compiler),
                     compiler,
                 }))
             }
@@ -105,6 +134,29 @@ impl CompilerContainer {
         }
     }
 
+    /// What a compiled shader's bytes depend on besides its source, entry point, stage and
+    /// shader model: which compiler, its version, and the flags a device of these
+    /// capabilities and features compiles with. `None` where the compiler's version cannot
+    /// be read (FXC's file version, DXC's build), so no pipeline cache data is trusted or
+    /// written for it.
+    pub(super) fn identity_for_cache(
+        &self,
+        private_caps: &super::PrivateCapabilities,
+        features: wgt::Features,
+    ) -> Option<Vec<u8>> {
+        match self {
+            CompilerContainer::Fxc(CompilerFxc { version, .. }) => {
+                Some(fxc_identity((*version)?, fxc_compile_flags(private_caps)))
+            }
+            CompilerContainer::DynamicDxc(CompilerDynamicDxc { version, .. })
+            | CompilerContainer::StaticDxc(CompilerStaticDxc { version, .. }) => dxc_identity(
+                version,
+                dxc_debug_info(private_caps),
+                features.contains(wgt::Features::SHADER_F16),
+            ),
+        }
+    }
+
     pub(super) fn compile(
         &self,
         device: &super::Device,
@@ -115,7 +167,7 @@ impl CompilerContainer {
         full_stage: &str,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         match self {
-            CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
+            CompilerContainer::Fxc(CompilerFxc { fxc, .. }) => compile_fxc(
                 device,
                 source,
                 source_name,
@@ -230,15 +282,7 @@ fn compile_fxc(
     fxc: &FxcLib,
 ) -> Result<super::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_fxc");
-    let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
-    if device
-        .shared
-        .private_caps
-        .instance_flags
-        .contains(wgt::InstanceFlags::DEBUG)
-    {
-        compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
-    }
+    let compile_flags = fxc_compile_flags(&device.shared.private_caps);
 
     let mut shader_data = None;
     let mut error = None;
@@ -272,6 +316,154 @@ fn compile_fxc(
             Err(crate::PipelineError::Linkage(stage_bit, full_msg))
         }
     }
+}
+
+/// The flags FXC compiles with on a device of these capabilities.
+fn fxc_compile_flags(private_caps: &super::PrivateCapabilities) -> u32 {
+    fxc_compile_flags_of(private_caps.instance_flags)
+}
+
+/// The flags FXC compiles with under these instance flags.
+fn fxc_compile_flags_of(instance_flags: wgt::InstanceFlags) -> u32 {
+    let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
+    if instance_flags.contains(wgt::InstanceFlags::DEBUG) {
+        compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
+    }
+    compile_flags
+}
+
+/// FXC's identity for a pipeline cache: its file version and the flags it compiles with.
+fn fxc_identity(version: u64, compile_flags: u32) -> Vec<u8> {
+    let mut identity = Vec::with_capacity(15);
+    identity.extend_from_slice(b"fxc");
+    identity.extend_from_slice(&version.to_le_bytes());
+    identity.extend_from_slice(&compile_flags.to_le_bytes());
+    identity
+}
+
+/// DXC's identity for a pipeline cache: its version, whether it compiles with debug
+/// information, and whether 16-bit types are on. `None` where nothing names DXC's build.
+fn dxc_identity(version: &DxcVersion, debug_info: bool, f16: bool) -> Option<Vec<u8>> {
+    let (kind, count, name) = match version.build.as_ref()? {
+        DxcBuild::Commit { count, hash } => (b'c', *count, hash),
+        DxcBuild::VersionString(string) => (b's', 0, string),
+    };
+    let mut identity = Vec::with_capacity(22 + name.len());
+    identity.extend_from_slice(b"dxc");
+    identity.extend_from_slice(&version.major.to_le_bytes());
+    identity.extend_from_slice(&version.minor.to_le_bytes());
+    identity.push(kind);
+    identity.extend_from_slice(&count.to_le_bytes());
+    identity.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    identity.extend_from_slice(name);
+    identity.push(debug_info as u8);
+    identity.push(f16 as u8);
+    Some(identity)
+}
+
+/// Whether DXC compiles with debug information and without optimizations on a device of
+/// these capabilities.
+fn dxc_debug_info(private_caps: &super::PrivateCapabilities) -> bool {
+    private_caps
+        .instance_flags
+        .contains(wgt::InstanceFlags::DEBUG)
+        && !private_caps.workarounds.avoid_shader_debug_info
+}
+
+/// The version DXC answers. DXC 1.0 didn't support `IDxcVersionInfo`, so if the cast fails it
+/// is taken to be 1.0. Its build is named by the commit `IDxcVersionInfo2` reports, or else by
+/// the version string `IDxcVersionInfo3` reports.
+fn dxc_version(compiler: &Dxc::IDxcCompiler3) -> DxcVersion {
+    let (mut major, mut minor) = (1, 0);
+    if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
+        unsafe {
+            version_info.GetVersion(&mut major, &mut minor).unwrap();
+        }
+    }
+    let commit = || {
+        let version_info = compiler.cast::<Dxc::IDxcVersionInfo2>().ok()?;
+        let mut count = 0;
+        let mut hash: *mut i8 = core::ptr::null_mut();
+        unsafe { version_info.GetCommitInfo(&mut count, &mut hash) }.ok()?;
+        let hash = unsafe { taken_string(hash) }?;
+        Some(DxcBuild::Commit { count, hash })
+    };
+    let version_string = || {
+        let version_info = compiler.cast::<Dxc::IDxcVersionInfo3>().ok()?;
+        let string = unsafe { version_info.GetCustomVersionString() }.ok()?;
+        unsafe { taken_string(string) }.map(DxcBuild::VersionString)
+    };
+    DxcVersion {
+        major,
+        minor,
+        build: commit().or_else(version_string),
+    }
+}
+
+/// The bytes of a string DXC allocated with `CoTaskMemAlloc` and left to the caller to free,
+/// which this frees; `None` for a null pointer.
+///
+/// # Safety
+///
+/// `string` is null or a nul-terminated string allocated with `CoTaskMemAlloc`, used nowhere
+/// else.
+unsafe fn taken_string(string: *mut i8) -> Option<Vec<u8>> {
+    if string.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(string) }.to_bytes().to_vec();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(string.cast_const().cast())) };
+    Some(bytes)
+}
+
+/// The file version of the `d3dcompiler_47.dll` this process has loaded, as Dawn reads it:
+/// the module's path, then its fixed file information. `None` where any step fails.
+fn fxc_file_version() -> Option<u64> {
+    use windows::Win32::{
+        Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+        },
+        System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW},
+    };
+
+    let name = OPCWSTR::new(FxcLib::PATH);
+    let module = unsafe { GetModuleHandleW(name.ptr()) }.ok()?;
+    let mut path = alloc::vec![0u16; 32_768];
+    let length = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+    if length == 0 || length >= path.len() {
+        return None;
+    }
+    path.truncate(length);
+    path.push(0);
+    let path = PCWSTR(path.as_ptr());
+
+    let size = unsafe { GetFileVersionInfoSizeW(path, None) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = alloc::vec![0u8; size as usize];
+    unsafe { GetFileVersionInfoW(path, None, size, data.as_mut_ptr().cast()) }.ok()?;
+
+    let mut fixed: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut fixed_length = 0u32;
+    let found = unsafe {
+        VerQueryValueW(
+            data.as_ptr().cast(),
+            windows::core::w!("\\"),
+            &mut fixed,
+            &mut fixed_length,
+        )
+    };
+    if !found.as_bool()
+        || fixed.is_null()
+        || (fixed_length as usize) < size_of::<VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+    // `VerQueryValueW` answers a pointer into `data`, which outlives this read; the
+    // structure has no alignment beyond `u32`'s, which the version block keeps.
+    let fixed = unsafe { fixed.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    Some((u64::from(fixed.dwFileVersionMS) << 32) | u64::from(fixed.dwFileVersionLS))
 }
 
 trait DxcObj: Interface {
@@ -398,17 +590,7 @@ fn compile_dxc(
         Dxc::DXC_ARG_ENABLE_STRICTNESS,
     ]);
 
-    if device
-        .shared
-        .private_caps
-        .instance_flags
-        .contains(wgt::InstanceFlags::DEBUG)
-        && !device
-            .shared
-            .private_caps
-            .workarounds
-            .avoid_shader_debug_info
-    {
+    if dxc_debug_info(&device.shared.private_caps) {
         compile_args.push(Dxc::DXC_ARG_DEBUG);
         compile_args.push(Dxc::DXC_ARG_SKIP_OPTIMIZATIONS);
     }
@@ -486,6 +668,92 @@ fn sanitize_source_name(name: &str) -> Option<String> {
         .collect();
 
     Some(format!("./{name}"))
+}
+
+#[cfg(test)]
+mod cache_identity_tests {
+    use super::*;
+    use crate::dx12::pipeline_cache::validation_key;
+
+    #[test]
+    fn the_validation_key_follows_the_compile_flags() {
+        let key = |flags: wgt::InstanceFlags| {
+            validation_key(
+                &fxc_identity(0x000a_0000_4a61_0001, fxc_compile_flags_of(flags)),
+                "5_1",
+            )
+        };
+        assert_ne!(
+            key(wgt::InstanceFlags::empty()),
+            key(wgt::InstanceFlags::DEBUG)
+        );
+        // Validation alone changes nothing FXC is handed, so it shares the key.
+        assert_eq!(
+            key(wgt::InstanceFlags::empty()),
+            key(wgt::InstanceFlags::VALIDATION)
+        );
+
+        let dxc = |debug_info, f16| {
+            validation_key(
+                &dxc_identity(&dxc_version(1, 8, 4823, b"416fab6b5"), debug_info, f16).unwrap(),
+                "6_0",
+            )
+        };
+        assert_ne!(dxc(false, false), dxc(true, false));
+        assert_ne!(dxc(false, false), dxc(false, true));
+        assert_ne!(
+            dxc(false, false),
+            validation_key(
+                &dxc_identity(&dxc_version(1, 7, 4823, b"416fab6b5"), false, false).unwrap(),
+                "6_0"
+            )
+        );
+    }
+
+    fn dxc_version(major: u32, minor: u32, commit_count: u32, commit_hash: &[u8]) -> DxcVersion {
+        DxcVersion {
+            major,
+            minor,
+            build: Some(DxcBuild::Commit {
+                count: commit_count,
+                hash: commit_hash.to_vec(),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_validation_key_follows_dxc_s_version_string_within_one_minor_version() {
+        let key = |string: &[u8]| {
+            let version = DxcVersion {
+                major: 1,
+                minor: 7,
+                build: Some(DxcBuild::VersionString(string.to_vec())),
+            };
+            validation_key(&dxc_identity(&version, false, false).unwrap(), "6_0")
+        };
+        assert_ne!(key(b"1.7.2308.0"), key(b"1.7.2212.0"));
+    }
+
+    #[test]
+    fn the_validation_key_follows_dxc_s_commit_within_one_minor_version() {
+        let key = |commit_count, commit_hash| {
+            validation_key(
+                &dxc_identity(&dxc_version(1, 8, commit_count, commit_hash), false, false).unwrap(),
+                "6_0",
+            )
+        };
+        assert_ne!(key(4823, &b"416fab6b5"[..]), key(4891, &b"af14220b4"[..]));
+    }
+
+    #[test]
+    fn a_dxc_that_names_no_build_has_no_identity() {
+        let version = DxcVersion {
+            major: 1,
+            minor: 8,
+            build: None,
+        };
+        assert_eq!(dxc_identity(&version, false, false), None);
+    }
 }
 
 #[cfg(test)]

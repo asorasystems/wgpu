@@ -1,9 +1,12 @@
 use std::{fmt::Write, num::NonZeroU64};
 
-use wgpu_test::{apply, gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
+use wgpu_test::{
+    apply, gpu_test, FailureCase, GpuTestConfiguration, TestParameters, TestingContext,
+};
 
 pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
     vec.push(PIPELINE_CACHE);
+    vec.push(PIPELINE_CACHE_KEEPS_A_SHADER_THE_DEVICE_COMPILED_EARLIER);
 }
 
 /// We want to test that using a pipeline cache doesn't cause failure
@@ -19,6 +22,77 @@ static PIPELINE_CACHE: GpuTestConfiguration = GpuTestConfiguration::new()
             .features(wgpu::Features::PIPELINE_CACHE),
     )
     .run_async(pipeline_cache_test);
+
+/// A pipeline made with a cache keeps its shader in that cache even when the device compiled
+/// the shader earlier for a pipeline made without one, so the cache's data holds every shader
+/// its pipelines use.
+///
+/// DX12 only: there the cache's data is the shaders' bytecode, while other back ends hand the
+/// driver's own data, whose contents are the driver's.
+#[apply(gpu_test!)]
+static PIPELINE_CACHE_KEEPS_A_SHADER_THE_DEVICE_COMPILED_EARLIER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .test_features_limits()
+                .features(wgpu::Features::PIPELINE_CACHE)
+                .skip(FailureCase::backend(
+                    wgpu::Backends::all() - wgpu::Backends::DX12,
+                )),
+        )
+        .run_sync(|ctx| {
+            let module = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("shader"),
+                    source: wgpu::ShaderSource::Wgsl(shader().into()),
+                });
+            let pipeline = |cache: Option<&wgpu::PipelineCache>| {
+                ctx.device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("pipeline"),
+                        layout: None,
+                        module: &module,
+                        entry_point: Some("main"),
+                        compilation_options: Default::default(),
+                        cache,
+                    })
+            };
+            let new_cache = || unsafe {
+                ctx.device
+                    .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("pipeline_cache"),
+                        data: None,
+                        fallback: false,
+                    })
+            };
+
+            // Compiled by the device for a pipeline without a cache.
+            drop(pipeline(None));
+
+            let empty = new_cache().get_data().unwrap();
+            let cache = new_cache();
+            drop(pipeline(Some(&cache)));
+            let kept = cache.get_data().unwrap();
+            assert!(
+                kept.len() > empty.len(),
+                "the cache's data ({} bytes) holds no more than an empty cache's ({} bytes)",
+                kept.len(),
+                empty.len()
+            );
+
+            // Read into a new cache, the data is the same: the shader is there once.
+            let read = unsafe {
+                ctx.device
+                    .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("pipeline_cache"),
+                        data: Some(&kept),
+                        fallback: false,
+                    })
+            };
+            drop(pipeline(Some(&read)));
+            assert_eq!(read.get_data().unwrap(), kept);
+        });
 
 /// Set to a higher value if adding a timing based assertion. This is otherwise fast to compile
 const ARRAY_SIZE: u64 = 256;

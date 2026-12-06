@@ -156,7 +156,7 @@ struct PipelineCacheHeader {
     /// The key which identifiers the device/adapter.
     /// This is used to validate that this pipeline cache (probably) was produced for
     /// the expected device.
-    /// On Vulkan: it is a combination of vendor ID and device ID
+    /// On Vulkan and DX12: it is a combination of vendor ID and device ID
     adapter_key: [u8; 15],
     /// A key used to validate that this device is still compatible with the cache
     ///
@@ -223,7 +223,10 @@ impl PipelineCacheHeader {
 
 fn adapter_key(adapter: &AdapterInfo) -> Result<[u8; 15], PipelineCacheValidationError> {
     match adapter.backend {
-        wgt::Backend::Vulkan => {
+        // On DX12 the vendor and device ids name the adapter as on Vulkan; what the
+        // hal's data depends on beyond the adapter (the shader compiler and its version)
+        // is in the validation key.
+        wgt::Backend::Vulkan | wgt::Backend::Dx12 => {
             // If these change size, the header format needs to change
             // We set the type explicitly so this won't compile in that case
             let v: [u8; 4] = adapter.vendor.to_be_bytes();
