@@ -172,6 +172,27 @@ pub(crate) fn validate_surface_configuration(
         );
         config.composite_alpha_mode = new_alpha_mode;
     }
+    match config.scaling_mode {
+        // `Auto` stretches where the surface can, and otherwise keeps the
+        // platform's behavior.
+        wgt::SurfaceScalingMode::Auto => {
+            if caps
+                .scaling_modes
+                .contains(&wgt::SurfaceScalingMode::Stretch)
+            {
+                config.scaling_mode = wgt::SurfaceScalingMode::Stretch;
+                api_log!("Automatically choosing scaling mode Stretch");
+            }
+        }
+        requested => {
+            if !caps.scaling_modes.contains(&requested) {
+                return Err(E::UnsupportedScalingMode {
+                    requested,
+                    available: caps.scaling_modes.clone(),
+                });
+            }
+        }
+    }
     if !caps.usage.contains(config.usage) {
         return Err(E::UnsupportedUsage {
             requested: config.usage,
@@ -199,6 +220,7 @@ mod surface_configuration_tests {
             usage: wgt::TextureUses::COLOR_TARGET,
             present_modes: vec![wgt::PresentMode::Fifo],
             composite_alpha_modes: vec![wgt::CompositeAlphaMode::Opaque],
+            scaling_modes: vec![],
         }
     }
 
@@ -210,6 +232,7 @@ mod surface_configuration_tests {
             maximum_frame_latency: 2,
             present_mode: wgt::PresentMode::Fifo,
             composite_alpha_mode: wgt::CompositeAlphaMode::Opaque,
+            scaling_mode: wgt::SurfaceScalingMode::Auto,
             format,
             color_space,
             extent: wgt::Extent3d {
@@ -390,6 +413,51 @@ mod surface_configuration_tests {
                 requested: wgt::SurfaceColorSpace::Bt2100Pq,
                 ..
             }
+        ));
+    }
+
+    fn scaling(
+        available: Vec<wgt::SurfaceScalingMode>,
+        requested: wgt::SurfaceScalingMode,
+    ) -> Result<wgt::SurfaceScalingMode, ConfigureSurfaceError> {
+        let mut caps = caps(vec![format_caps(
+            wgt::TextureFormat::Bgra8Unorm,
+            wgt::SurfaceColorSpaces::SRGB,
+        )]);
+        caps.scaling_modes = available;
+        let mut config = config(wgt::TextureFormat::Bgra8Unorm, wgt::SurfaceColorSpace::Auto);
+        config.scaling_mode = requested;
+        validate_surface_configuration(&mut config, &caps, 4096).map(|()| config.scaling_mode)
+    }
+
+    /// `Auto` stretches where the surface offers it, and stays `Auto` (the
+    /// platform's own behavior) where the backend offers no choice.
+    #[test]
+    fn auto_scaling_resolves_to_stretch_where_offered() {
+        use wgt::SurfaceScalingMode as S;
+        assert_eq!(
+            scaling(vec![S::Stretch, S::OneToOne], S::Auto).unwrap(),
+            S::Stretch
+        );
+        assert_eq!(scaling(vec![S::OneToOne], S::Auto).unwrap(), S::Auto);
+        assert_eq!(scaling(vec![], S::Auto).unwrap(), S::Auto);
+    }
+
+    /// A scaling mode the surface does not list is refused.
+    #[test]
+    fn unsupported_scaling_mode_is_refused() {
+        use wgt::SurfaceScalingMode as S;
+        assert_eq!(
+            scaling(vec![S::Stretch, S::OneToOne], S::OneToOne).unwrap(),
+            S::OneToOne
+        );
+        assert!(matches!(
+            scaling(vec![S::Stretch], S::OneToOne),
+            Err(ConfigureSurfaceError::UnsupportedScalingMode { .. })
+        ));
+        assert!(matches!(
+            scaling(vec![], S::Stretch),
+            Err(ConfigureSurfaceError::UnsupportedScalingMode { .. })
         ));
     }
 }

@@ -139,6 +139,32 @@ pub enum CompositeAlphaMode {
     Inherit = 4,
 }
 
+/// How the presentation engine shows surface textures whose size differs from
+/// the surface's (for example while a window is being resized).
+///
+/// Support is queried via [`SurfaceCapabilities::scaling_modes`].
+#[repr(C)]
+#[derive(Debug, ConstDefault!, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum SurfaceScalingMode {
+    /// Chooses [`Stretch`](Self::Stretch) if the surface supports it, and
+    /// otherwise leaves the platform's own behavior in place.
+    #[custom(default)]
+    Auto = 0,
+    /// The texture is stretched to fill the surface.
+    ///
+    /// * **Supported on**: DX12 (all surfaces).
+    Stretch = 1,
+    /// The texture is shown unscaled from the surface's top-left corner; the
+    /// part outside the surface is clipped, and the part of the surface the
+    /// texture does not cover shows the platform's background.
+    ///
+    /// * **Supported on**: DX12 swap chains made from a window handle (not
+    ///   composition surfaces, which require stretching).
+    OneToOne = 2,
+}
+
 /// The color space in which the presentation engine interprets the values
 /// written to a surface texture.
 ///
@@ -561,6 +587,11 @@ pub struct SurfaceCapabilities {
     ///
     /// Will return at least one element, [`CompositeAlphaMode::Opaque`] or [`CompositeAlphaMode::Inherit`].
     pub alpha_modes: Vec<CompositeAlphaMode>,
+    /// List of supported scaling modes to use with the given adapter.
+    ///
+    /// Empty where the backend does not let the application choose; there only
+    /// [`SurfaceScalingMode::Auto`] can be configured.
+    pub scaling_modes: Vec<SurfaceScalingMode>,
     /// Bitflag of supported texture usages for the surface to use with the given adapter.
     ///
     /// The usage [`TextureUsages::RENDER_ATTACHMENT`] is guaranteed.
@@ -590,6 +621,7 @@ impl Default for SurfaceCapabilities {
             format_capabilities: Vec::new(),
             present_modes: Vec::new(),
             alpha_modes: vec![CompositeAlphaMode::Opaque],
+            scaling_modes: Vec::new(),
             usages: TextureUsages::RENDER_ATTACHMENT,
         }
     }
@@ -870,6 +902,11 @@ pub struct SurfaceConfiguration<V> {
     pub desired_maximum_frame_latency: u32,
     /// Specifies how the alpha channel of the textures should be handled during compositing.
     pub alpha_mode: CompositeAlphaMode,
+    /// Specifies how textures whose size differs from the surface's are shown.
+    ///
+    /// [`SurfaceScalingMode::Auto`] (the default) is always valid; any other
+    /// value must be in [`SurfaceCapabilities::scaling_modes`].
+    pub scaling_mode: SurfaceScalingMode,
     /// Specifies what view formats will be allowed when calling `Texture::create_view` on
     /// the texture returned by `Surface::get_current_texture`.
     ///
@@ -900,6 +937,7 @@ impl<V: Clone> SurfaceConfiguration<V> {
             present_mode: self.present_mode,
             desired_maximum_frame_latency: self.desired_maximum_frame_latency,
             alpha_mode: self.alpha_mode,
+            scaling_mode: self.scaling_mode,
             view_formats: fun(&self.view_formats),
         }
     }

@@ -42,6 +42,20 @@ Bottom level categories:
 
 ## Unreleased
 
+### New Features
+
+#### General
+
+- Add `SurfaceConfiguration::scaling_mode` and `SurfaceCapabilities::scaling_modes`, which say how the presentation engine shows surface textures whose size differs from the surface's. `SurfaceScalingMode::Auto` (the default) keeps today's behavior; `OneToOne` shows the texture unscaled from the top-left corner, so a window can render into buffers larger than itself during a resize without the frame being stretched. The DXGI swap chains (DX12, and Vulkan's DXGI swap chain on Windows) support `Stretch` on every surface and `OneToOne` on window-handle swap chains (`DXGI_SCALING_NONE`); other backends report no modes for now. By `@<github-user>` in [#XXXXX](https://github.com/gfx-rs/wgpu/pull/XXXXX).
+
+```diff
+ wgpu::SurfaceConfiguration {
+     alpha_mode: wgpu::CompositeAlphaMode::Auto,
++    scaling_mode: wgpu::SurfaceScalingMode::Auto,
+     // ...
+ }
+```
+
 ### Bug Fixes
 
 #### naga

@@ -56,12 +56,23 @@ pub(crate) fn supports_allow_tearing(factory: &DxgiFactory) -> bool {
     }
 }
 
+/// Maps a [`wgt::SurfaceScalingMode`] to `DXGI_SCALING`. `Auto` keeps DXGI's stretching.
+pub(crate) fn map_scaling_mode(mode: wgt::SurfaceScalingMode) -> Dxgi::DXGI_SCALING {
+    match mode {
+        wgt::SurfaceScalingMode::Auto | wgt::SurfaceScalingMode::Stretch => {
+            Dxgi::DXGI_SCALING_STRETCH
+        }
+        wgt::SurfaceScalingMode::OneToOne => Dxgi::DXGI_SCALING_NONE,
+    }
+}
+
 /// Builds the flip-model `DXGI_SWAP_CHAIN_DESC1`.
 pub(crate) fn swap_chain_descriptor(
     format: Dxgi::Common::DXGI_FORMAT,
     size: wgt::Extent3d,
     buffer_count: u32,
     alpha_mode: Dxgi::Common::DXGI_ALPHA_MODE,
+    scaling_mode: wgt::SurfaceScalingMode,
     flags: Dxgi::DXGI_SWAP_CHAIN_FLAG,
 ) -> Dxgi::DXGI_SWAP_CHAIN_DESC1 {
     Dxgi::DXGI_SWAP_CHAIN_DESC1 {
@@ -76,7 +87,7 @@ pub(crate) fn swap_chain_descriptor(
         },
         BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: buffer_count,
-        Scaling: Dxgi::DXGI_SCALING_STRETCH,
+        Scaling: map_scaling_mode(scaling_mode),
         SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
         Flags: flags.0 as u32,
     }
@@ -202,6 +213,16 @@ pub(crate) fn surface_capabilities(
         ]
     };
 
+    // Composition swap chains require `DXGI_SCALING_STRETCH`; a window's swap chain may also be
+    // shown unscaled (`DXGI_SCALING_NONE`).
+    let scaling_modes = match target {
+        SurfaceTarget::WndHandle(_) => vec![
+            wgt::SurfaceScalingMode::Stretch,
+            wgt::SurfaceScalingMode::OneToOne,
+        ],
+        _ => vec![wgt::SurfaceScalingMode::Stretch],
+    };
+
     crate::SurfaceCapabilities {
         formats,
         // See https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice1-setmaximumframelatency
@@ -212,6 +233,7 @@ pub(crate) fn surface_capabilities(
             | wgt::TextureUses::COPY_DST,
         present_modes,
         composite_alpha_modes,
+        scaling_modes,
     }
 }
 

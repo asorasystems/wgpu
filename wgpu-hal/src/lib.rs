@@ -2374,6 +2374,11 @@ pub struct SurfaceCapabilities {
     ///
     /// Must be at least one.
     pub composite_alpha_modes: Vec<wgt::CompositeAlphaMode>,
+
+    /// List of scaling modes the application may choose.
+    ///
+    /// Empty where the backend does not let the application choose.
+    pub scaling_modes: Vec<wgt::SurfaceScalingMode>,
 }
 
 impl SurfaceCapabilities {
@@ -2928,6 +2933,11 @@ pub struct SurfaceConfiguration {
     pub present_mode: wgt::PresentMode,
     /// Alpha composition mode.
     pub composite_alpha_mode: wgt::CompositeAlphaMode,
+    /// How textures of another size than the surface are shown. Either listed
+    /// in `SurfaceCapabilities::scaling_modes`, or
+    /// [`wgt::SurfaceScalingMode::Auto`] where that list is empty, which leaves
+    /// the platform's behavior in place.
+    pub scaling_mode: wgt::SurfaceScalingMode,
     /// Format of the surface textures.
     pub format: wgt::TextureFormat,
     /// Color space in which the presentation engine interprets the surface

@@ -873,6 +873,7 @@ impl DxgiSurface {
             config.extent,
             buffer_count,
             dxgi::conv::map_acomposite_alpha_mode(config.composite_alpha_mode),
+            config.scaling_mode,
             flags,
         );
 

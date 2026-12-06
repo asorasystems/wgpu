@@ -1184,6 +1184,7 @@ impl crate::Surface for Surface {
                     config.extent,
                     swap_chain_buffer,
                     auxil::dxgi::conv::map_acomposite_alpha_mode(config.composite_alpha_mode),
+                    config.scaling_mode,
                     flags,
                 );
                 let swap_chain1 = match self.target {

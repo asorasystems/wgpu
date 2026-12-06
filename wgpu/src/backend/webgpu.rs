@@ -4524,6 +4524,8 @@ impl dispatch::SurfaceInterface for WebSurface {
             // Doesn't really have meaning on the web.
             present_modes: vec![wgt::PresentMode::Fifo],
             // https://gpuweb.github.io/gpuweb/#gpucanvasalphamode
+            // A canvas is always scaled by the page's CSS, never by this setting.
+            scaling_modes: Vec::new(),
             alpha_modes: vec![
                 wgt::CompositeAlphaMode::Opaque,
                 wgt::CompositeAlphaMode::PreMultiplied,
