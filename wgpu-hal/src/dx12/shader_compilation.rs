@@ -149,11 +149,9 @@ impl CompilerContainer {
                 Some(fxc_identity((*version)?, fxc_compile_flags(private_caps)))
             }
             CompilerContainer::DynamicDxc(CompilerDynamicDxc { version, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { version, .. }) => dxc_identity(
-                version,
-                dxc_debug_info(private_caps),
-                features.contains(wgt::Features::SHADER_F16),
-            ),
+            | CompilerContainer::StaticDxc(CompilerStaticDxc { version, .. }) => {
+                dxc_identity(version, &dxc_device_args(private_caps, features))
+            }
         }
     }
 
@@ -341,14 +339,14 @@ fn fxc_identity(version: u64, compile_flags: u32) -> Vec<u8> {
     identity
 }
 
-/// DXC's identity for a pipeline cache: its version, whether it compiles with debug
-/// information, and whether 16-bit types are on. `None` where nothing names DXC's build.
-fn dxc_identity(version: &DxcVersion, debug_info: bool, f16: bool) -> Option<Vec<u8>> {
+/// DXC's identity for a pipeline cache: its version and the arguments a device hands it
+/// besides the shader's own. `None` where nothing names DXC's build.
+fn dxc_identity(version: &DxcVersion, device_args: &[PCWSTR]) -> Option<Vec<u8>> {
     let (kind, count, name) = match version.build.as_ref()? {
         DxcBuild::Commit { count, hash } => (b'c', *count, hash),
         DxcBuild::VersionString(string) => (b's', 0, string),
     };
-    let mut identity = Vec::with_capacity(22 + name.len());
+    let mut identity = Vec::with_capacity(24 + name.len());
     identity.extend_from_slice(b"dxc");
     identity.extend_from_slice(&version.major.to_le_bytes());
     identity.extend_from_slice(&version.minor.to_le_bytes());
@@ -356,9 +354,35 @@ fn dxc_identity(version: &DxcVersion, debug_info: bool, f16: bool) -> Option<Vec
     identity.extend_from_slice(&count.to_le_bytes());
     identity.extend_from_slice(&(name.len() as u32).to_le_bytes());
     identity.extend_from_slice(name);
-    identity.push(debug_info as u8);
-    identity.push(f16 as u8);
+    identity.extend_from_slice(&(device_args.len() as u32).to_le_bytes());
+    for arg in device_args {
+        // SAFETY: every argument comes from `dxc_device_args`, a static nul-terminated string.
+        let arg = unsafe { arg.as_wide() };
+        identity.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+        identity.extend(arg.iter().flat_map(|unit| unit.to_le_bytes()));
+    }
     Some(identity)
+}
+
+/// The arguments DXC is handed on a device of these capabilities and features, besides the
+/// shader's name, entry point, target and the fixed language options.
+fn dxc_device_args(
+    private_caps: &super::PrivateCapabilities,
+    features: wgt::Features,
+) -> arrayvec::ArrayVec<PCWSTR, 3> {
+    dxc_device_args_of(dxc_debug_info(private_caps), features)
+}
+
+fn dxc_device_args_of(debug_info: bool, features: wgt::Features) -> arrayvec::ArrayVec<PCWSTR, 3> {
+    let mut args = arrayvec::ArrayVec::new_const();
+    if debug_info {
+        args.push(Dxc::DXC_ARG_DEBUG);
+        args.push(Dxc::DXC_ARG_SKIP_OPTIMIZATIONS);
+    }
+    if features.intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16) {
+        args.push(windows::core::w!("-enable-16bit-types"));
+    }
+    args
 }
 
 /// Whether DXC compiles with debug information and without optimizations on a device of
@@ -590,17 +614,10 @@ fn compile_dxc(
         Dxc::DXC_ARG_ENABLE_STRICTNESS,
     ]);
 
-    if dxc_debug_info(&device.shared.private_caps) {
-        compile_args.push(Dxc::DXC_ARG_DEBUG);
-        compile_args.push(Dxc::DXC_ARG_SKIP_OPTIMIZATIONS);
-    }
-
-    if device
-        .features
-        .intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16)
-    {
-        compile_args.push(windows::core::w!("-enable-16bit-types"));
-    }
+    compile_args.extend(dxc_device_args(
+        &device.shared.private_caps,
+        device.features,
+    ));
 
     let buffer = Dxc::DxcBuffer {
         Ptr: source.as_ptr().cast(),
@@ -693,18 +710,22 @@ mod cache_identity_tests {
             key(wgt::InstanceFlags::VALIDATION)
         );
 
-        let dxc = |debug_info, f16| {
+        let none = wgt::Features::empty();
+        let dxc = |debug_info, features| {
             validation_key(
-                &dxc_identity(&dxc_version(1, 8, 4823, b"416fab6b5"), debug_info, f16).unwrap(),
+                &dxc_identity(
+                    &dxc_version(1, 8, 4823, b"416fab6b5"),
+                    &dxc_device_args_of(debug_info, features),
+                )
+                .unwrap(),
                 "6_0",
             )
         };
-        assert_ne!(dxc(false, false), dxc(true, false));
-        assert_ne!(dxc(false, false), dxc(false, true));
+        assert_ne!(dxc(false, none), dxc(true, none));
         assert_ne!(
-            dxc(false, false),
+            dxc(false, none),
             validation_key(
-                &dxc_identity(&dxc_version(1, 7, 4823, b"416fab6b5"), false, false).unwrap(),
+                &dxc_identity(&dxc_version(1, 7, 4823, b"416fab6b5"), &[]).unwrap(),
                 "6_0"
             )
         );
@@ -722,6 +743,23 @@ mod cache_identity_tests {
     }
 
     #[test]
+    fn the_validation_key_follows_each_feature_that_turns_on_16_bit_types() {
+        let key = |features| {
+            validation_key(
+                &dxc_identity(
+                    &dxc_version(1, 8, 4823, b"416fab6b5"),
+                    &dxc_device_args_of(false, features),
+                )
+                .unwrap(),
+                "6_0",
+            )
+        };
+        let none = key(wgt::Features::empty());
+        assert_ne!(none, key(wgt::Features::SHADER_F16));
+        assert_ne!(none, key(wgt::Features::SHADER_I16));
+    }
+
+    #[test]
     fn the_validation_key_follows_dxc_s_version_string_within_one_minor_version() {
         let key = |string: &[u8]| {
             let version = DxcVersion {
@@ -729,7 +767,7 @@ mod cache_identity_tests {
                 minor: 7,
                 build: Some(DxcBuild::VersionString(string.to_vec())),
             };
-            validation_key(&dxc_identity(&version, false, false).unwrap(), "6_0")
+            validation_key(&dxc_identity(&version, &[]).unwrap(), "6_0")
         };
         assert_ne!(key(b"1.7.2308.0"), key(b"1.7.2212.0"));
     }
@@ -738,7 +776,7 @@ mod cache_identity_tests {
     fn the_validation_key_follows_dxc_s_commit_within_one_minor_version() {
         let key = |commit_count, commit_hash| {
             validation_key(
-                &dxc_identity(&dxc_version(1, 8, commit_count, commit_hash), false, false).unwrap(),
+                &dxc_identity(&dxc_version(1, 8, commit_count, commit_hash), &[]).unwrap(),
                 "6_0",
             )
         };
@@ -752,7 +790,7 @@ mod cache_identity_tests {
             minor: 8,
             build: None,
         };
-        assert_eq!(dxc_identity(&version, false, false), None);
+        assert_eq!(dxc_identity(&version, &[]), None);
     }
 }
 
