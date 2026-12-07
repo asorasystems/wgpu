@@ -167,6 +167,7 @@ dx12 = [
     "windows/Win32_Graphics_Gdi",
     "windows/Win32_Security",
     "windows/Win32_Storage_FileSystem",
+    "windows/Win32_System_Com",
     "windows/Win32_System_Diagnostics_Debug",
     "windows/Win32_System_Kernel",
     "windows/Win32_System_LibraryLoader",

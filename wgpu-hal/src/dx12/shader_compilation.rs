@@ -27,8 +27,7 @@ pub(super) struct CompilerFxc {
 
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
-    /// The major and minor version `IDxcVersionInfo` answers (1.0 where it is not there).
-    version: (u32, u32),
+    version: DxcVersion,
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
@@ -37,9 +36,20 @@ pub(super) struct CompilerDynamicDxc {
 
 pub(super) struct CompilerStaticDxc {
     max_shader_model: wgt::DxcShaderModel,
-    /// The major and minor version `IDxcVersionInfo` answers (1.0 where it is not there).
-    version: (u32, u32),
+    version: DxcVersion,
     compiler: Dxc::IDxcCompiler3,
+}
+
+/// The version a DXC answers: the major and minor version from `IDxcVersionInfo` (1.0 where
+/// it is not there), and the commit it was built from, from `IDxcVersionInfo2` (`None` where
+/// it is not there). DXC's releases share a major and minor version across builds whose
+/// output differs (1.8.2405 and 1.8.2407 both answer 1.8), so only the commit names a build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DxcVersion {
+    major: u32,
+    minor: u32,
+    /// The number of commits and the commit's hash, as DXC reports them.
+    commit: Option<(u32, Vec<u8>)>,
 }
 
 #[derive(Debug, Error)]
@@ -66,11 +76,11 @@ impl CompilerContainer {
 
         let compiler = dxc.create_instance::<Dxc::IDxcCompiler3>()?;
 
-        let (major, minor) = dxc_version(&compiler);
+        let version = dxc_version(&compiler);
 
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
-            max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
-            version: (major, minor),
+            max_shader_model: wgt::DxcShaderModel::from_dxc_version(version.major, version.minor),
+            version,
             compiler,
             _dxc: dxc,
         }))
@@ -117,7 +127,8 @@ impl CompilerContainer {
     /// What a compiled shader's bytes depend on besides its source, entry point, stage and
     /// shader model: which compiler, its version, and the flags a device of these
     /// capabilities and features compiles with. `None` where the compiler's version cannot
-    /// be read, so no pipeline cache data is trusted or written for it.
+    /// be read (FXC's file version, DXC's commit), so no pipeline cache data is trusted or
+    /// written for it.
     pub(super) fn identity_for_cache(
         &self,
         private_caps: &super::PrivateCapabilities,
@@ -128,13 +139,11 @@ impl CompilerContainer {
                 Some(fxc_identity((*version)?, fxc_compile_flags(private_caps)))
             }
             CompilerContainer::DynamicDxc(CompilerDynamicDxc { version, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { version, .. }) => {
-                Some(dxc_identity(
-                    *version,
-                    dxc_debug_info(private_caps),
-                    features.contains(wgt::Features::SHADER_F16),
-                ))
-            }
+            | CompilerContainer::StaticDxc(CompilerStaticDxc { version, .. }) => dxc_identity(
+                version,
+                dxc_debug_info(private_caps),
+                features.contains(wgt::Features::SHADER_F16),
+            ),
         }
     }
 
@@ -323,15 +332,19 @@ fn fxc_identity(version: u64, compile_flags: u32) -> Vec<u8> {
 }
 
 /// DXC's identity for a pipeline cache: its version, whether it compiles with debug
-/// information, and whether 16-bit types are on.
-fn dxc_identity(version: (u32, u32), debug_info: bool, f16: bool) -> Vec<u8> {
-    let mut identity = Vec::with_capacity(13);
+/// information, and whether 16-bit types are on. `None` where DXC does not report its commit.
+fn dxc_identity(version: &DxcVersion, debug_info: bool, f16: bool) -> Option<Vec<u8>> {
+    let (commit_count, commit_hash) = version.commit.as_ref()?;
+    let mut identity = Vec::with_capacity(21 + commit_hash.len());
     identity.extend_from_slice(b"dxc");
-    identity.extend_from_slice(&version.0.to_le_bytes());
-    identity.extend_from_slice(&version.1.to_le_bytes());
+    identity.extend_from_slice(&version.major.to_le_bytes());
+    identity.extend_from_slice(&version.minor.to_le_bytes());
+    identity.extend_from_slice(&commit_count.to_le_bytes());
+    identity.extend_from_slice(&(commit_hash.len() as u32).to_le_bytes());
+    identity.extend_from_slice(commit_hash);
     identity.push(debug_info as u8);
     identity.push(f16 as u8);
-    identity
+    Some(identity)
 }
 
 /// Whether DXC compiles with debug information and without optimizations on a device of
@@ -343,16 +356,35 @@ fn dxc_debug_info(private_caps: &super::PrivateCapabilities) -> bool {
         && !private_caps.workarounds.avoid_shader_debug_info
 }
 
-/// The major and minor version DXC answers; DXC 1.0 didn't support `IDxcVersionInfo`, so if
-/// the cast fails it is taken to be 1.0.
-fn dxc_version(compiler: &Dxc::IDxcCompiler3) -> (u32, u32) {
+/// The version DXC answers. DXC 1.0 didn't support `IDxcVersionInfo`, so if the cast fails it
+/// is taken to be 1.0; a DXC without `IDxcVersionInfo2` reports no commit.
+fn dxc_version(compiler: &Dxc::IDxcCompiler3) -> DxcVersion {
     let (mut major, mut minor) = (1, 0);
     if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
         unsafe {
             version_info.GetVersion(&mut major, &mut minor).unwrap();
         }
     }
-    (major, minor)
+    let commit = compiler
+        .cast::<Dxc::IDxcVersionInfo2>()
+        .ok()
+        .and_then(|version_info| {
+            let mut count = 0;
+            let mut hash: *mut i8 = core::ptr::null_mut();
+            unsafe { version_info.GetCommitInfo(&mut count, &mut hash) }.ok()?;
+            if hash.is_null() {
+                return None;
+            }
+            // DXC allocates the hash with `CoTaskMemAlloc` and leaves freeing it to the caller.
+            let bytes = unsafe { CStr::from_ptr(hash) }.to_bytes().to_vec();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(hash.cast_const().cast())) };
+            Some((count, bytes))
+        });
+    DxcVersion {
+        major,
+        minor,
+        commit,
+    }
 }
 
 /// The file version of the `d3dcompiler_47.dll` this process has loaded, as Dawn reads it:
@@ -632,13 +664,50 @@ mod cache_identity_tests {
             key(wgt::InstanceFlags::VALIDATION)
         );
 
-        let dxc = |debug_info, f16| validation_key(&dxc_identity((1, 8), debug_info, f16), "6_0");
+        let dxc = |debug_info, f16| {
+            validation_key(
+                &dxc_identity(&dxc_version(1, 8, 4823, b"416fab6b5"), debug_info, f16).unwrap(),
+                "6_0",
+            )
+        };
         assert_ne!(dxc(false, false), dxc(true, false));
         assert_ne!(dxc(false, false), dxc(false, true));
         assert_ne!(
             dxc(false, false),
-            validation_key(&dxc_identity((1, 7), false, false), "6_0")
+            validation_key(
+                &dxc_identity(&dxc_version(1, 7, 4823, b"416fab6b5"), false, false).unwrap(),
+                "6_0"
+            )
         );
+    }
+
+    fn dxc_version(major: u32, minor: u32, commit_count: u32, commit_hash: &[u8]) -> DxcVersion {
+        DxcVersion {
+            major,
+            minor,
+            commit: Some((commit_count, commit_hash.to_vec())),
+        }
+    }
+
+    #[test]
+    fn the_validation_key_follows_dxc_s_commit_within_one_minor_version() {
+        let key = |commit_count, commit_hash| {
+            validation_key(
+                &dxc_identity(&dxc_version(1, 8, commit_count, commit_hash), false, false).unwrap(),
+                "6_0",
+            )
+        };
+        assert_ne!(key(4823, &b"416fab6b5"[..]), key(4891, &b"af14220b4"[..]));
+    }
+
+    #[test]
+    fn a_dxc_that_reports_no_commit_has_no_identity() {
+        let version = DxcVersion {
+            major: 1,
+            minor: 8,
+            commit: None,
+        };
+        assert_eq!(dxc_identity(&version, false, false), None);
     }
 }
 
