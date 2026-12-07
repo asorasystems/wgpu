@@ -41,15 +41,25 @@ pub(super) struct CompilerStaticDxc {
 }
 
 /// The version a DXC answers: the major and minor version from `IDxcVersionInfo` (1.0 where
-/// it is not there), and the commit it was built from, from `IDxcVersionInfo2` (`None` where
-/// it is not there). DXC's releases share a major and minor version across builds whose
-/// output differs (1.8.2405 and 1.8.2407 both answer 1.8), so only the commit names a build.
+/// it is not there), and what names its build. DXC's releases share a major and minor version
+/// across builds whose output differs (1.8.2405 and 1.8.2407 both answer 1.8), so only the
+/// build tells them apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DxcVersion {
     major: u32,
     minor: u32,
-    /// The number of commits and the commit's hash, as DXC reports them.
-    commit: Option<(u32, Vec<u8>)>,
+    /// `None` where DXC reports neither a commit nor a version string.
+    build: Option<DxcBuild>,
+}
+
+/// What names a DXC build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DxcBuild {
+    /// The number of commits and the commit's hash, from `IDxcVersionInfo2`.
+    Commit { count: u32, hash: Vec<u8> },
+    /// The full version string from `IDxcVersionInfo3` (such as `1.7.2308.0`), for a DXC
+    /// without `IDxcVersionInfo2`, as the statically linked one is.
+    VersionString(Vec<u8>),
 }
 
 #[derive(Debug, Error)]
@@ -127,7 +137,7 @@ impl CompilerContainer {
     /// What a compiled shader's bytes depend on besides its source, entry point, stage and
     /// shader model: which compiler, its version, and the flags a device of these
     /// capabilities and features compiles with. `None` where the compiler's version cannot
-    /// be read (FXC's file version, DXC's commit), so no pipeline cache data is trusted or
+    /// be read (FXC's file version, DXC's build), so no pipeline cache data is trusted or
     /// written for it.
     pub(super) fn identity_for_cache(
         &self,
@@ -332,16 +342,20 @@ fn fxc_identity(version: u64, compile_flags: u32) -> Vec<u8> {
 }
 
 /// DXC's identity for a pipeline cache: its version, whether it compiles with debug
-/// information, and whether 16-bit types are on. `None` where DXC does not report its commit.
+/// information, and whether 16-bit types are on. `None` where nothing names DXC's build.
 fn dxc_identity(version: &DxcVersion, debug_info: bool, f16: bool) -> Option<Vec<u8>> {
-    let (commit_count, commit_hash) = version.commit.as_ref()?;
-    let mut identity = Vec::with_capacity(21 + commit_hash.len());
+    let (kind, count, name) = match version.build.as_ref()? {
+        DxcBuild::Commit { count, hash } => (b'c', *count, hash),
+        DxcBuild::VersionString(string) => (b's', 0, string),
+    };
+    let mut identity = Vec::with_capacity(22 + name.len());
     identity.extend_from_slice(b"dxc");
     identity.extend_from_slice(&version.major.to_le_bytes());
     identity.extend_from_slice(&version.minor.to_le_bytes());
-    identity.extend_from_slice(&commit_count.to_le_bytes());
-    identity.extend_from_slice(&(commit_hash.len() as u32).to_le_bytes());
-    identity.extend_from_slice(commit_hash);
+    identity.push(kind);
+    identity.extend_from_slice(&count.to_le_bytes());
+    identity.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    identity.extend_from_slice(name);
     identity.push(debug_info as u8);
     identity.push(f16 as u8);
     Some(identity)
@@ -357,7 +371,8 @@ fn dxc_debug_info(private_caps: &super::PrivateCapabilities) -> bool {
 }
 
 /// The version DXC answers. DXC 1.0 didn't support `IDxcVersionInfo`, so if the cast fails it
-/// is taken to be 1.0; a DXC without `IDxcVersionInfo2` reports no commit.
+/// is taken to be 1.0. Its build is named by the commit `IDxcVersionInfo2` reports, or else by
+/// the version string `IDxcVersionInfo3` reports.
 fn dxc_version(compiler: &Dxc::IDxcCompiler3) -> DxcVersion {
     let (mut major, mut minor) = (1, 0);
     if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
@@ -365,26 +380,40 @@ fn dxc_version(compiler: &Dxc::IDxcCompiler3) -> DxcVersion {
             version_info.GetVersion(&mut major, &mut minor).unwrap();
         }
     }
-    let commit = compiler
-        .cast::<Dxc::IDxcVersionInfo2>()
-        .ok()
-        .and_then(|version_info| {
-            let mut count = 0;
-            let mut hash: *mut i8 = core::ptr::null_mut();
-            unsafe { version_info.GetCommitInfo(&mut count, &mut hash) }.ok()?;
-            if hash.is_null() {
-                return None;
-            }
-            // DXC allocates the hash with `CoTaskMemAlloc` and leaves freeing it to the caller.
-            let bytes = unsafe { CStr::from_ptr(hash) }.to_bytes().to_vec();
-            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(hash.cast_const().cast())) };
-            Some((count, bytes))
-        });
+    let commit = || {
+        let version_info = compiler.cast::<Dxc::IDxcVersionInfo2>().ok()?;
+        let mut count = 0;
+        let mut hash: *mut i8 = core::ptr::null_mut();
+        unsafe { version_info.GetCommitInfo(&mut count, &mut hash) }.ok()?;
+        let hash = unsafe { taken_string(hash) }?;
+        Some(DxcBuild::Commit { count, hash })
+    };
+    let version_string = || {
+        let version_info = compiler.cast::<Dxc::IDxcVersionInfo3>().ok()?;
+        let string = unsafe { version_info.GetCustomVersionString() }.ok()?;
+        unsafe { taken_string(string) }.map(DxcBuild::VersionString)
+    };
     DxcVersion {
         major,
         minor,
-        commit,
+        build: commit().or_else(version_string),
     }
+}
+
+/// The bytes of a string DXC allocated with `CoTaskMemAlloc` and left to the caller to free,
+/// which this frees; `None` for a null pointer.
+///
+/// # Safety
+///
+/// `string` is null or a nul-terminated string allocated with `CoTaskMemAlloc`, used nowhere
+/// else.
+unsafe fn taken_string(string: *mut i8) -> Option<Vec<u8>> {
+    if string.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(string) }.to_bytes().to_vec();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(string.cast_const().cast())) };
+    Some(bytes)
 }
 
 /// The file version of the `d3dcompiler_47.dll` this process has loaded, as Dawn reads it:
@@ -685,8 +714,24 @@ mod cache_identity_tests {
         DxcVersion {
             major,
             minor,
-            commit: Some((commit_count, commit_hash.to_vec())),
+            build: Some(DxcBuild::Commit {
+                count: commit_count,
+                hash: commit_hash.to_vec(),
+            }),
         }
+    }
+
+    #[test]
+    fn the_validation_key_follows_dxc_s_version_string_within_one_minor_version() {
+        let key = |string: &[u8]| {
+            let version = DxcVersion {
+                major: 1,
+                minor: 7,
+                build: Some(DxcBuild::VersionString(string.to_vec())),
+            };
+            validation_key(&dxc_identity(&version, false, false).unwrap(), "6_0")
+        };
+        assert_ne!(key(b"1.7.2308.0"), key(b"1.7.2212.0"));
     }
 
     #[test]
@@ -701,11 +746,11 @@ mod cache_identity_tests {
     }
 
     #[test]
-    fn a_dxc_that_reports_no_commit_has_no_identity() {
+    fn a_dxc_that_names_no_build_has_no_identity() {
         let version = DxcVersion {
             major: 1,
             minor: 8,
-            commit: None,
+            build: None,
         };
         assert_eq!(dxc_identity(&version, false, false), None);
     }
