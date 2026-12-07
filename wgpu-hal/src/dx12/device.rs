@@ -422,17 +422,6 @@ impl super::Device {
             }
         };
 
-        {
-            let mut shader_cache = self.shader_cache.lock();
-            let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
-            if let Some(value) = shader_cache.entries.get_mut(&key) {
-                value.last_used = nr_of_shaders_compiled;
-                return Ok(value.shader.clone());
-            }
-        }
-
-        let source_name = stage.module.raw_name.as_deref();
-
         let full_stage = format!(
             "{}_{}",
             naga::back::hlsl::shader_stage_to_hlsl_str(naga_stage),
@@ -443,6 +432,28 @@ impl super::Device {
             let cache_key = super::pipeline_cache::key(&full_stage, &key.entry_point, &key.source);
             (cache, cache_key)
         });
+
+        let compiled_earlier = {
+            let mut shader_cache = self.shader_cache.lock();
+            let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
+            shader_cache.entries.get_mut(&key).map(|value| {
+                value.last_used = nr_of_shaders_compiled;
+                value.shader.clone()
+            })
+        };
+        if let Some(compiled_shader) = compiled_earlier {
+            // The device compiled this shader earlier, perhaps without this cache: the cache
+            // keeps it too, so its data holds every shader its pipelines use.
+            if let Some((cache, cache_key)) = cache_and_key {
+                cache
+                    .entries
+                    .lock()
+                    .keep(cache_key, compiled_shader.bytecode());
+            }
+            return Ok(compiled_shader);
+        }
+
+        let source_name = stage.module.raw_name.as_deref();
         let found = cache_and_key
             .as_ref()
             .and_then(|(cache, cache_key)| cache.entries.lock().get(cache_key));

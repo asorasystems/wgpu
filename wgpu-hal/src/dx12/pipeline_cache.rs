@@ -14,7 +14,8 @@
 //! the cache empty, never an error, so no entry whose bytes were changed is ever handed to the
 //! driver.
 //!
-//! An entry is marked used when a pipeline made with the cache finds it or compiles it. Data
+//! An entry is marked used when a pipeline made with the cache finds it, compiles it, or finds
+//! it in the device's own shader cache (which enters it here if it is not here yet). Data
 //! read back that would pass [`MOST_BYTES`] holds only the entries used in this cache's life,
 //! so entries for shaders no longer made are let go of, the stored data stays bounded, and a
 //! run that reaches the bound keeps what it used. The mark never enters the data: the same
@@ -78,6 +79,18 @@ impl Entries {
                 used: true,
             },
         );
+    }
+
+    /// Keeps bytecode the device already holds under its key, marked used. An entry already
+    /// under the key keeps its bytes.
+    pub(super) fn keep(&mut self, key: Vec<u8>, bytecode: Arc<[u8]>) {
+        self.map
+            .entry(key)
+            .and_modify(|entry| entry.used = true)
+            .or_insert(Entry {
+                bytecode,
+                used: true,
+            });
     }
 
     /// The data that makes these entries again, within [`MOST_BYTES`].
@@ -307,6 +320,28 @@ mod tests {
                 .get(&key("ps_5_1", "fs_main", "float4 b;"))
                 .as_deref(),
             None
+        );
+    }
+
+    #[test]
+    fn a_shader_kept_from_the_device_is_entered_or_marked_used() {
+        let mut entries = Entries::read(Some(&two().data()));
+        // Already here: marked used, its bytes kept.
+        entries.keep(key("vs_5_1", "vs_main", "float4 a;"), Arc::from([1; 32]));
+        // Not here yet: entered.
+        entries.keep(key("cs_5_1", "main", "uint c;"), Arc::from([3; 16]));
+        let within = entries.data_within(usize::MAX);
+        let mut bounded = Entries::read(Some(&entries.data_within(within.len() - 1)));
+        assert_eq!(bounded.map.len(), 2);
+        assert_eq!(
+            bounded
+                .get(&key("vs_5_1", "vs_main", "float4 a;"))
+                .as_deref(),
+            Some(&[7; 32][..])
+        );
+        assert_eq!(
+            bounded.get(&key("cs_5_1", "main", "uint c;")).as_deref(),
+            Some(&[3; 16][..])
         );
     }
 
